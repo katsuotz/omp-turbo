@@ -1,6 +1,15 @@
 {
   "name": "omp-turbo",
+  "version": "0.1.0",
   "private": true,
-  "scripts": { "test": "bun test turbo.test.js" },
-  "devDependencies": { "@oh-my-pi/pi-natives": "19.9.1" }
+  "scripts": {
+    "test": "bun test turbo.test.js",
+    "check": "bun check --no-script --no-follow-imports --moduleResolution bundler --module preserve --allowImportingTsExtensions --types bun turbo.ts bench.ts",
+    "bench": "bun bench.ts"
+  },
+  "devDependencies": {
+    "@oh-my-pi/pi-coding-agent": "19.9.1",
+    "@oh-my-pi/pi-natives": "19.9.1",
+    "@types/bun": "1.5.0"
+  }
 }

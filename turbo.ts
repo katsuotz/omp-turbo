@@ -42,7 +42,7 @@ function mutationTargets(args: Record<string, unknown>) {
 
 // Walk forward only. Appending a turn cannot change any previously rendered message.
 // Rebuild anchors from this request, so compaction cannot leave dangling references.
-function scan(messages: Messages, mode: 'summary' | 'measure' | 'rewrite') {
+function scan(messages: Messages, mode: 'summary' | 'measure' | 'rewrite', sizes?: Map<string, number>) {
   const seen = new Map<string, Map<string, number>>()
   const anchors = new Map<string, { text: string; turn: number; size?: number }>()
   const ranges = new Map<string, [number, number][]>()
@@ -120,7 +120,12 @@ function scan(messages: Messages, mode: 'summary' | 'measure' | 'rewrite') {
     }
     // Require larger savings for distant evidence; refresh small excerpts instead.
     const distance = turn - anchor.turn
-    const gain = (anchor.size ??= tokens(text)) - referenceTokens
+    if (anchor.size === undefined) {
+      anchor.size = sizes?.get(text) ?? tokens(text)
+      // Bound retained text to 32 duplicate excerpts, never cache a rewrite decision.
+      if (sizes && text.length <= 8192 && sizes.size < 32) sizes.set(text, anchor.size)
+    }
+    const gain = anchor.size - referenceTokens
     if (gain < Math.min(256, 1 + distance * 4)) {
       anchor.turn = turn
       continue
@@ -167,21 +172,26 @@ function history(agents: boolean) {
 }
 
 export default function turbo(pi: ExtensionAPI) {
-  registerTurbo(pi, join(homedir(), '.omp', 'agent', 'turbo.enabled'))
+  registerTurbo(pi, join(homedir(), '.omp', 'agent', 'turbo.disabled'))
 }
 
-export function registerTurbo(pi: ExtensionAPI, marker: string) {
+export function registerTurbo(pi: Pick<ExtensionAPI, 'on' | 'registerCommand'>, disabledMarker: string) {
+  const sizes = new Map<string, number>()
   const starts = new Map<string, number>()
   const timings = new Map<string, { ms: number; calls: number; errors: number; max: number }>()
   function reset() {
     starts.clear()
+    sizes.clear()
     timings.clear()
   }
   pi.on('session_start', reset)
   pi.on('session_switch', reset)
   pi.on('context', event => {
-    if (!existsSync(marker)) return
-    const { output } = scan(event.messages, 'rewrite')
+    if (existsSync(disabledMarker)) {
+      sizes.clear()
+      return
+    }
+    const { output } = scan(event.messages, 'rewrite', sizes)
     if (output) return { messages: output }
   })
   pi.on('tool_execution_start', e => { starts.set(e.toolCallId, performance.now()) })
@@ -218,13 +228,13 @@ export function registerTurbo(pi: ExtensionAPI, marker: string) {
       }
       if (['optimize', 'optimize on', 'optimize off'].includes(section)) {
         try {
-          if (section === 'optimize on') writeFileSync(marker, '', { flag: 'a' })
-          if (section === 'optimize off') rmSync(marker, { force: true })
+          if (section === 'optimize off') writeFileSync(disabledMarker, '', { flag: 'a' })
+          if (section === 'optimize on') rmSync(disabledMarker, { force: true })
         } catch {
           ctx.ui.notify('Cannot change global optimization. Check permissions in ~/.omp/agent.', 'error')
           return
         }
-        ctx.ui.notify([`Turbo · optimization ${existsSync(marker) ? 'ON' : 'OFF'} · global`,
+        ctx.ui.notify([`Turbo · optimization ${existsSync(disabledMarker) ? 'OFF' : 'ON'} · global`,
           'Identical reads can reuse earlier results across turns.',
           'History stays intact. Switching may invalidate prompt cache.',
           '/turbo compare    /turbo optimize on    /turbo optimize off'].join('\n'))
@@ -270,7 +280,7 @@ export function registerTurbo(pi: ExtensionAPI, marker: string) {
       if (section === 'diagnose') {
         const tips = []
         if (usage && usage.percent >= 80) tips.push(`Context ${usage.percent.toFixed(0)}% full. Review /turbo tokens before /compact.`)
-        if (saved) tips.push(`${number(saved)} tokens eligible. See /turbo compare. Optimization ${existsSync(marker) ? 'ON' : 'OFF'} globally.`)
+        if (saved) tips.push(`${number(saved)} tokens eligible. See /turbo compare. Optimization ${existsSync(disabledMarker) ? 'OFF' : 'ON'} globally.`)
         if (repeats > eligible) tips.push(`${repeats - eligible} other repeat reads. Check whether revalidation was necessary.`)
         if (overlaps) tips.push(`${overlaps} overlapping ranges. Narrow the next read to missing lines.`)
         if (otherTokens) tips.push(`${number(otherTokens)} repeated non-read tokens. Review /turbo waste before repeating commands.`)

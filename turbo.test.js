@@ -15,7 +15,7 @@ function session() {
   const events = {}, branch = []
   let run, output
   dir ??= mkdtempSync(join(tmpdir(), 'turbo-'))
-  registerTurbo({ on: (name, cb) => events[name] = cb, registerCommand: (_, cmd) => run = cmd.handler }, join(dir, 'turbo.enabled'))
+  registerTurbo({ on: (name, cb) => events[name] = cb, registerCommand: (_, cmd) => run = cmd.handler }, join(dir, 'turbo.disabled'))
   const ctx = { getContextUsage: () => undefined, sessionManager: { getBranch: () => branch, getSessionId: () => 'local' }, ui: { notify: s => output = s } }
   return { events, branch, ctx, async report(section = '') {
     await run(section, ctx)
@@ -61,7 +61,8 @@ test('preview matches global optimization across existing instances, restarts an
   const messages = batch(text, text)
   branch.push(...messages.map(message => ({type:'message', message})))
   const apply = () => events.context({messages}, ctx)
-  expect(apply()).toBeUndefined()
+  expect(apply().messages[2].content[0].text).toContain('Identical read')
+  expect(await report('optimize')).toContain('ON · global')
   expect(await report('diagnose')).toContain('/turbo compare')
   expect(await report('waste')).toContain('50.0%')
   await report('optimize on')
@@ -82,6 +83,9 @@ test('preview matches global optimization across existing instances, restarts an
   expect(apply()).toBeUndefined()
   expect(await peer.report('optimize')).toContain('OFF · global')
   expect(session().events.context({messages})).toBeUndefined()
+  await peer.report('optimize on')
+  expect(apply().messages).toEqual(result)
+  expect(session().events.context({messages}).messages).toEqual(result)
 })
 
 test('changed data, tiny results, different selectors, metadata and errors stay intact', async () => {
