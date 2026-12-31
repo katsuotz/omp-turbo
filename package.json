@@ -1,0 +1,6 @@
+{
+  "name": "omp-turbo",
+  "private": true,
+  "scripts": { "test": "bun test turbo.test.js" },
+  "devDependencies": { "@oh-my-pi/pi-natives": "19.9.1" }
+}

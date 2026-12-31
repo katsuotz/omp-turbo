@@ -1,17 +1,95 @@
-import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent'
+import type { ContextEvent, ExtensionAPI } from '@oh-my-pi/pi-coding-agent'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { Database } from 'bun:sqlite'
+import { countTokens, Encoding } from '@oh-my-pi/pi-natives'
 
 const number = (n: number) => n.toLocaleString('en-US')
 const time = (ms: number | null) => ms == null ? 'no samples' : `${(ms / 1000).toFixed(2)} s`
 const ratio = (n: number, total: number) => total ? `${(100 * n / total).toFixed(1)}%` : 'no samples'
-const row = (key: string, value: string) => `${key.padEnd(15)}${value}`
+const row = (key: string, value: string) => `${key.padEnd(19)}${value}`
+const tokens = (text: string) => countTokens(text, Encoding.O200kBase)
+const reference = '[Identical read: see the first matching result in this batch.]'
+const referenceTokens = tokens(reference)
+type Messages = ContextEvent['messages']
 
-function history() {
+// A batch ends at any non-result. Never rely on evidence outside the actual request.
+function scan(messages: Messages, mode: 'summary' | 'measure' | 'rewrite') {
+  const seen = new Map<string, Map<string, number>>()
+  const batch = new Map<string, string | null>()
+  const rewrite = mode === 'rewrite'
+  const calls = new Map<string, string>()
+  let output: Messages | undefined
+  let reads = 0, repeats = 0, chars = 0, repeatedTokens = 0, total = 0, saved = 0, eligible = 0
+  let cached = 0, prompt = 0, wait = 0, samples = 0
+  for (const [index, msg] of messages.entries()) {
+    if (msg.role !== 'toolResult') {
+      batch.clear()
+      calls.clear()
+      if (msg.role !== 'assistant') continue
+      if (!rewrite && msg.usage) {
+        cached += msg.usage.cacheRead
+        prompt += msg.usage.input + msg.usage.cacheRead + msg.usage.cacheWrite
+        if (msg.ttft != null) { wait += msg.ttft; samples++ }
+      }
+      for (const block of msg.content) {
+        if (block.type === 'toolCall' && block.name === 'read' && typeof block.arguments.path === 'string')
+          calls.set(block.id, block.arguments.path)
+      }
+      continue
+    }
+    if (msg.toolName !== 'read' || msg.isError || msg.content.length !== 1 || msg.content[0].type !== 'text') continue
+    const path = calls.get(msg.toolCallId)
+    if (!path) continue
+    calls.delete(msg.toolCallId)
+    const block = msg.content[0]
+    const text = block.text
+    if (!text) continue
+    let size: number | undefined
+    if (!rewrite) {
+      const outputs = seen.get(path) ?? new Map<string, number>()
+      size = outputs.get(text)
+      if (size !== undefined) { repeats++; chars += text.length; repeatedTokens += size }
+      else { size = mode === 'measure' ? tokens(text) : 0; outputs.set(text, size); seen.set(path, outputs) }
+      total += size
+      reads++
+      if (mode === 'summary') continue
+    }
+    if (Object.keys(block).some(key => key !== 'text' && key !== 'type')) continue
+    if (!batch.has(path)) {
+      batch.set(path, text)
+      continue
+    }
+    if (batch.get(path) !== text) {
+      batch.set(path, null)
+      continue
+    }
+    const gain = (size ?? tokens(text)) - referenceTokens
+    if (gain <= 0) continue
+    eligible++
+    saved += gain
+    if (rewrite) {
+      output ??= messages.slice()
+      output[index] = { ...msg, content: [{ type: 'text', text: reference }] }
+    }
+  }
+  return { output, reads, repeats, chars, repeatedTokens, total, saved, eligible, cached, prompt, wait, samples }
+}
+
+function history(agents: boolean) {
   const db = new Database(join(homedir(), '.omp', 'stats.db'), { readonly: true })
   try {
     const since = Date.now() - 7 * 86400000
+    if (agents) {
+      const [sessions, requests, errors, wait, duration, generated] = db.query(`SELECT count(distinct session_file),
+        count(*), sum(case when stop_reason='error' then 1 else 0 end), avg(ttft), avg(duration), sum(output_tokens)
+        FROM messages WHERE agent_type='subagent' AND timestamp >= ?`).values(since)[0] as number[]
+      if (!requests) return 'No subagent records in the last 7 days. Sync with /stats.'
+      return ['Turbo · subagents · 7 days · all projects',
+        row('Sessions', number(sessions)), row('Requests', `${number(requests)} · errors ${errors}`),
+        row('First token', `${time(wait)} mean`), row('Request time', `${time(duration)} mean`),
+        row('Output tokens', number(generated)), 'Request time excludes gaps between calls.'].join('\n')
+    }
     const [count, last, ttft, duration, cached, prompt] = db.query(`SELECT count(*), max(timestamp), avg(ttft), avg(duration),
       sum(cache_read_tokens), sum(input_tokens + cache_write_tokens + cache_read_tokens)
       FROM messages WHERE timestamp >= ?`).values(since)[0] as number[]
@@ -29,66 +107,107 @@ function history() {
 
 export default function turbo(pi: ExtensionAPI) {
   const starts = new Map<string, number>()
-  const timings = new Map<string, { ms: number; calls: number; errors: number }>()
-  pi.on('session_start', () => { starts.clear(); timings.clear() })
+  const timings = new Map<string, { ms: number; calls: number; errors: number; max: number }>()
+  let enabledSession: string | undefined
+  function reset() {
+    starts.clear()
+    timings.clear()
+    enabledSession = undefined
+  }
+  pi.on('session_start', reset)
+  pi.on('session_switch', reset)
+  pi.on('context', (event, ctx) => {
+    if (!enabledSession || ctx.sessionManager.getSessionId() !== enabledSession) return
+    const { output } = scan(event.messages, 'rewrite')
+    if (output) return { messages: output }
+  })
   pi.on('tool_execution_start', e => { starts.set(e.toolCallId, performance.now()) })
   pi.on('tool_execution_end', e => {
     const start = starts.get(e.toolCallId)
     if (start === undefined) return
     starts.delete(e.toolCallId)
-    const stat = timings.get(e.toolName) ?? { ms: 0, calls: 0, errors: 0 }
-    stat.ms += performance.now() - start
+    const stat = timings.get(e.toolName) ?? { ms: 0, calls: 0, errors: 0, max: 0 }
+    const elapsed = performance.now() - start
+    stat.ms += elapsed
+    stat.max = Math.max(stat.max, elapsed)
     stat.calls++
     if (e.isError) stat.errors++
     timings.set(e.toolName, stat)
   })
 
   pi.registerCommand('turbo', {
-    description: 'Inspect latency, repeated reads and cache · context | tools | history',
+    description: 'Local diagnostics · diagnose | waste | tokens | tools | agents | history | compare | optimize [on|off]',
     async handler(args, ctx) {
       const section = args.trim()
-      if (section === 'history') {
-        try { ctx.ui.notify(history()) }
+      if (section === 'history' || section === 'agents') {
+        try { ctx.ui.notify(history(section === 'agents')) }
         catch { ctx.ui.notify('Cannot read ~/.omp/stats.db. Run /stats to sync or check the database path.', 'warning') }
+        return
+      }
+      if (section === 'tokens') {
+        const breakdown = await ctx.getContextBreakdown()
+        if (!breakdown) return ctx.ui.notify('No context breakdown yet. Retry after a model response.')
+        ctx.ui.notify(['Turbo · current context · estimated tokens',
+          ...breakdown.categories.map(c => row(c.label, number(c.tokens))),
+          row('Used', `${number(breakdown.usedTokens)} / ${number(breakdown.contextWindow)}`),
+          row('Free', number(breakdown.freeTokens)), row('Compact reserve', number(breakdown.autoCompactBufferTokens))].join('\n'))
+        return
+      }
+      if (['optimize', 'optimize on', 'optimize off'].includes(section)) {
+        const id = ctx.sessionManager.getSessionId()
+        if (section === 'optimize on') enabledSession = id
+        if (section === 'optimize off') enabledSession = undefined
+        ctx.ui.notify([`Turbo · optimization ${enabledSession === id ? 'ON' : 'OFF'} · this session`,
+          'Only identical read text in one batch is shortened.',
+          'History stays intact. Switching may invalidate prompt cache.',
+          '/turbo compare    /turbo optimize on    /turbo optimize off'].join('\n'))
         return
       }
       const ranked = [...timings].sort((a, b) => b[1].ms - a[1].ms)
       if (section === 'tools') {
         ctx.ui.notify(['Turbo · tool time since session start',
-          ...ranked.map(([name, s]) => row(name, `${time(s.ms)} · calls ${s.calls} · errors ${s.errors}`)),
+          ...ranked.map(([name, s]) => row(name, `${time(s.ms)} · mean ${time(s.ms / s.calls)} · max ${time(s.max)} · calls ${s.calls} · errors ${s.errors}`)),
           ranked.length ? 'Parallel calls overlap. Times are cumulative.' : 'No completed calls observed yet.'].join('\n'))
         return
       }
-      if (section && section !== 'context') {
-        ctx.ui.notify('Use /turbo, /turbo context, /turbo tools or /turbo history.', 'warning')
+      if (!['', 'context', 'diagnose', 'waste', 'compare'].includes(section)) {
+        ctx.ui.notify('Use /turbo diagnose | context | waste | tokens | tools | agents | history | compare | optimize [on|off]', 'warning')
         return
       }
       const usage = ctx.getContextUsage()
-      const paths = new Map<string, string>()
-      const seen = new Map<string, Set<string>>()
-      let reads = 0, repeats = 0, chars = 0, cached = 0, prompt = 0, wait = 0, samples = 0
-      for (const entry of ctx.sessionManager.getBranch()) {
-        if (entry.type !== 'message') continue
-        const msg = entry.message
-        if (msg.role === 'assistant') {
-          cached += msg.usage.cacheRead
-          prompt += msg.usage.input + msg.usage.cacheRead + msg.usage.cacheWrite
-          if (msg.ttft != null) { wait += msg.ttft; samples++ }
-          for (const block of msg.content) {
-            if (block.type === 'toolCall' && block.name === 'read' && typeof block.arguments.path === 'string')
-              paths.set(block.id, block.arguments.path)
-          }
-        } else if (msg.role === 'toolResult' && msg.toolName === 'read' && !msg.isError) {
-          const path = paths.get(msg.toolCallId)
-          if (!path || msg.content.length !== 1 || msg.content[0].type !== 'text') continue
-          const text = msg.content[0].text
-          if (!text) continue
-          reads++
-          const outputs = seen.get(path) ?? new Set<string>()
-          if (outputs.has(text)) { repeats++; chars += text.length }
-          outputs.add(text)
-          seen.set(path, outputs)
-        }
+      const messages: Messages = []
+      for (const entry of ctx.sessionManager.getBranch()) if (entry.type === 'message') messages.push(entry.message)
+      const mode = !section || section === 'context' ? 'summary' : 'measure'
+      const { reads, repeats, chars, repeatedTokens, total, saved, eligible, cached, prompt, wait, samples } = scan(messages, mode)
+      if (section === 'waste') {
+        ctx.ui.notify(['Turbo · duplicate read analysis · branch (o200k)',
+          row('Read text', `${number(total)} tokens · ${reads} results`),
+          row('Repeated text', `${number(repeatedTokens)} tokens · ${ratio(repeatedTokens, total)}`),
+          row('Protected repeats', `${repeats - eligible} of ${repeats}`),
+          row('Eligible', `${eligible} · ${number(saved)} tokens net`),
+          'Revalidation may be intentional. Only same-batch copies qualify.'].join('\n'))
+        return
+      }
+      if (section === 'compare') {
+        ctx.ui.notify(['Turbo · branch replay · read text only (o200k)',
+          row('Exact repeats', `${repeats} / ${reads} · ${number(repeatedTokens)} tokens`),
+          row('Eligible', `${eligible} same-batch repeats`),
+          row('Before', number(total)), row('After', number(total - saved)),
+          row('Potential saving', `${number(saved)} tokens · ${ratio(saved, total)}`),
+          'Includes pre-compaction history. Not billed savings.'].join('\n'))
+        return
+      }
+      if (section === 'diagnose') {
+        const tips = []
+        if (usage && usage.percent >= 80) tips.push(`Context ${usage.percent.toFixed(0)}% full. Review /turbo tokens before /compact.`)
+        if (saved) tips.push(`${number(saved)} tokens eligible. Preview /turbo compare before /turbo optimize on.`)
+        if (repeats > eligible) tips.push(`${repeats - eligible} other repeat reads. Check whether revalidation was necessary.`)
+        const failures = ranked.find(([, s]) => s.errors)
+        if (failures) tips.push(`${failures[0]} had ${failures[1].errors} failed calls. Inspect retries.`)
+        if (ranked.length) tips.push(`${ranked[0][0]} leads cumulative tool time (${time(ranked[0][1].ms)}). Inspect /turbo tools.`)
+        if (samples) tips.push(`First token ${time(wait / samples)} mean. Compare with /turbo history.`)
+        ctx.ui.notify(['Turbo · findings', ...(tips.length ? tips : ['No actionable signal yet. Check /turbo history for prior runs.'])].join('\n'))
+        return
       }
       const lines = ['Turbo · active branch', row('Context now', usage ? `${number(usage.tokens)} / ${number(usage.contextWindow)} tokens · ${ratio(usage.tokens, usage.contextWindow)}` : 'not measured'),
         row('Cached input', ratio(cached, prompt)), row('First token', samples ? `${time(wait / samples)} mean · ${samples} samples` : 'no samples'),
@@ -97,7 +216,7 @@ export default function turbo(pi: ExtensionAPI) {
         lines.push('Same path and identical text only, across this branch.', 'Past reads may already be compacted. Inspect /context.')
       } else {
         if (ranked.length) lines.push(row('Top tool', `${ranked[0][0]} · ${time(ranked[0][1].ms)} cumulative since start`))
-        lines.push('', repeats ? 'Reuse unchanged excerpts when safe. Verify after edits.' : 'Compare with /turbo history before tuning.', '/turbo context    /turbo tools    /turbo history')
+        lines.push('', '/turbo diagnose    tokens    waste    tools    agents', '/turbo compare     optimize    context    history')
       }
       ctx.ui.notify(lines.join('\n'))
     },
