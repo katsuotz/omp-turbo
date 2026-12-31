@@ -1,11 +1,21 @@
-import { test, expect } from 'bun:test'
-import turbo from './turbo.ts'
+import { test, expect, afterEach } from 'bun:test'
+import { registerTurbo } from './turbo.ts'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { countTokens, Encoding } from '@oh-my-pi/pi-natives'
+
+let dir
+afterEach(() => {
+  if (dir) rmSync(dir, { recursive: true, force: true })
+  dir = undefined
+})
 
 function session() {
   const events = {}, branch = []
   let run, output
-  turbo({ on: (name, cb) => events[name] = cb, registerCommand: (_, cmd) => run = cmd.handler })
+  dir ??= mkdtempSync(join(tmpdir(), 'turbo-'))
+  registerTurbo({ on: (name, cb) => events[name] = cb, registerCommand: (_, cmd) => run = cmd.handler }, join(dir, 'turbo.enabled'))
   const ctx = { getContextUsage: () => undefined, sessionManager: { getBranch: () => branch, getSessionId: () => 'local' }, ui: { notify: s => output = s } }
   return { events, branch, ctx, async report(section = '') {
     await run(section, ctx)
@@ -45,7 +55,8 @@ function batch(...texts) {
   }))]
 }
 
-test('preview matches rewritten tokens, preserves full history and stays session-local', async () => {
+test('preview matches global optimization across existing instances, restarts and session switches', async () => {
+  const peer = session()
   const { branch, events, ctx, report } = session()
   const messages = batch(text, text)
   branch.push(...messages.map(message => ({type:'message', message})))
@@ -62,12 +73,15 @@ test('preview matches rewritten tokens, preserves full history and stays session
   const saving = size(text) - size(result[2].content[0].text)
   expect(saving).toBeGreaterThan(0)
   expect(await report('compare')).toContain(`${saving} tokens ·`)
-  expect(events.context({messages}, {sessionManager:{getSessionId:()=> 'other'}})).toBeUndefined()
-  await report('optimize off')
-  expect(apply()).toBeUndefined()
-  await report('optimize on')
+  expect(peer.events.context({messages}).messages).toEqual(result)
+  const restarted = session()
+  expect(await restarted.report('optimize')).toContain('ON · global')
   events.session_switch()
+  expect(apply().messages).toEqual(result)
+  await restarted.report('optimize off')
   expect(apply()).toBeUndefined()
+  expect(await peer.report('optimize')).toContain('OFF · global')
+  expect(session().events.context({messages})).toBeUndefined()
 })
 
 test('changed data, tiny results, different selectors, metadata, errors and earlier batches stay intact', async () => {

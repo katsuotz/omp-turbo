@@ -1,6 +1,7 @@
 import type { ContextEvent, ExtensionAPI } from '@oh-my-pi/pi-coding-agent'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
+import { existsSync, rmSync, writeFileSync } from 'node:fs'
 import { Database } from 'bun:sqlite'
 import { countTokens, Encoding } from '@oh-my-pi/pi-natives'
 
@@ -106,18 +107,20 @@ function history(agents: boolean) {
 }
 
 export default function turbo(pi: ExtensionAPI) {
+  registerTurbo(pi, join(homedir(), '.omp', 'agent', 'turbo.enabled'))
+}
+
+export function registerTurbo(pi: ExtensionAPI, marker: string) {
   const starts = new Map<string, number>()
   const timings = new Map<string, { ms: number; calls: number; errors: number; max: number }>()
-  let enabledSession: string | undefined
   function reset() {
     starts.clear()
     timings.clear()
-    enabledSession = undefined
   }
   pi.on('session_start', reset)
   pi.on('session_switch', reset)
-  pi.on('context', (event, ctx) => {
-    if (!enabledSession || ctx.sessionManager.getSessionId() !== enabledSession) return
+  pi.on('context', event => {
+    if (!existsSync(marker)) return
     const { output } = scan(event.messages, 'rewrite')
     if (output) return { messages: output }
   })
@@ -154,10 +157,14 @@ export default function turbo(pi: ExtensionAPI) {
         return
       }
       if (['optimize', 'optimize on', 'optimize off'].includes(section)) {
-        const id = ctx.sessionManager.getSessionId()
-        if (section === 'optimize on') enabledSession = id
-        if (section === 'optimize off') enabledSession = undefined
-        ctx.ui.notify([`Turbo · optimization ${enabledSession === id ? 'ON' : 'OFF'} · this session`,
+        try {
+          if (section === 'optimize on') writeFileSync(marker, '', { flag: 'a' })
+          if (section === 'optimize off') rmSync(marker, { force: true })
+        } catch {
+          ctx.ui.notify('Cannot change global optimization. Check permissions in ~/.omp/agent.', 'error')
+          return
+        }
+        ctx.ui.notify([`Turbo · optimization ${existsSync(marker) ? 'ON' : 'OFF'} · global`,
           'Only identical read text in one batch is shortened.',
           'History stays intact. Switching may invalidate prompt cache.',
           '/turbo compare    /turbo optimize on    /turbo optimize off'].join('\n'))
@@ -200,7 +207,7 @@ export default function turbo(pi: ExtensionAPI) {
       if (section === 'diagnose') {
         const tips = []
         if (usage && usage.percent >= 80) tips.push(`Context ${usage.percent.toFixed(0)}% full. Review /turbo tokens before /compact.`)
-        if (saved) tips.push(`${number(saved)} tokens eligible. Preview /turbo compare before /turbo optimize on.`)
+        if (saved) tips.push(`${number(saved)} tokens eligible. See /turbo compare. Optimization ${existsSync(marker) ? 'ON' : 'OFF'} globally.`)
         if (repeats > eligible) tips.push(`${repeats - eligible} other repeat reads. Check whether revalidation was necessary.`)
         const failures = ranked.find(([, s]) => s.errors)
         if (failures) tips.push(`${failures[0]} had ${failures[1].errors} failed calls. Inspect retries.`)
