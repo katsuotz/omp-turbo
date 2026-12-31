@@ -84,7 +84,7 @@ test('preview matches global optimization across existing instances, restarts an
   expect(session().events.context({messages})).toBeUndefined()
 })
 
-test('changed data, tiny results, different selectors, metadata, errors and earlier batches stay intact', async () => {
+test('changed data, tiny results, different selectors, metadata and errors stay intact', async () => {
   const {events, ctx, report} = session()
   await report('optimize on')
   const different = batch(text, text)
@@ -95,8 +95,63 @@ test('changed data, tiny results, different selectors, metadata, errors and earl
   signed[2].content[0].textSignature = 'signed'
   const mixed = batch(text, text)
   mixed[2].content.push({type:'image'})
-  for (const messages of [batch(text, text+'!', text), batch('ok','ok'), different, failed, signed, mixed, [...batch(text), ...batch(text)]])
+  for (const messages of [batch(text, text+'!', text), batch('ok','ok'), different, failed, signed, mixed])
     expect(events.context({messages},ctx)).toBeUndefined()
+})
+
+test('cross-turn references preserve the prefix and require a retained full copy', async () => {
+  const {events, report, branch} = session()
+  await report('optimize on')
+  const next = batch(text)
+  next[0].content[0].id = next[1].toolCallId = 'next'
+  const messages = [...batch(text), {role:'user',content:'check again'}, ...next]
+  branch.push(...messages.map(message => ({type:'message', message})))
+  const first = events.context({messages}).messages
+  expect(first[1].content[0].text).toBe(text)
+  expect(first.at(-1).content[0].text).toContain('Identical read')
+  expect(await report('compare')).toContain('1 across turns')
+  const appended = events.context({messages:[...messages,...batch('changed')]}).messages
+  expect(appended.slice(0,first.length)).toEqual(first)
+  expect(events.context({messages:next})).toBeUndefined()
+  for (const name of ['edit','write']) {
+    const mutation = {role:'assistant',content:[{type:'toolCall',name,arguments:{path:'orders.ts'}}]}
+    expect(events.context({messages:[...batch(text),mutation,...next]})).toBeUndefined()
+  }
+  expect(events.context({messages:[...batch(text),...batch(text+'!'),...next]})).toBeUndefined()
+})
+
+test('invalidate every patch target but retain evidence for unrelated edits and reminders', async () => {
+  const {events,report} = session()
+  await report('optimize on')
+  const edit = input => ({role:'assistant',content:[{type:'toolCall',name:'edit',arguments:{input}}]})
+  const apply = middle => events.context({messages:[...batch(text),middle,...batch(text)]})
+  expect(apply(edit('@@:open a.ts\n@@:open orders.ts'))).toBeUndefined()
+  expect(apply(edit('unknown patch format'))).toBeUndefined()
+  expect(apply(edit('@@:open unrelated.ts'))).toBeDefined()
+  expect(apply({role:'developer',content:'reminder'})).toBeDefined()
+  expect(apply({role:'compactionSummary'})).toBeUndefined()
+})
+
+test('distant small reads refresh while near copies compress', async () => {
+  const {events, report} = session()
+  await report('optimize on')
+  const small = text.slice(0,180)
+  const gap = Array.from({length:50}, () => ({role:'assistant',content:[]}))
+  expect(events.context({messages:[...batch(small),...batch(small)]})).toBeDefined()
+  expect(events.context({messages:[...batch(small),...gap,...batch(small)]})).toBeUndefined()
+})
+
+test('intersecting selectors and duplicate non-read output are reported, not rewritten', async () => {
+  const {events, report, branch} = session()
+  await report('optimize on')
+  const messages = batch(text,text,text)
+  messages[0].content[1].arguments.path = 'orders.ts:20+10'
+  messages[0].content[2].arguments.path = 'orders.ts:30-40'
+  for (const toolName of ['grep','bash','grep']) messages.push({...messages[1],toolName})
+  branch.push(...messages.map(message => ({type:'message',message})))
+  expect(events.context({messages})).toBeUndefined()
+  expect(await report('waste')).toMatch(/Range overlaps +1 .*\nOther tool copies +1 /)
+  expect(await report('diagnose')).toContain('missing lines')
 })
 
 test('native breakdown reports reserve and unavailable context separately', async () => {

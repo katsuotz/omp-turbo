@@ -10,14 +10,44 @@ const time = (ms: number | null) => ms == null ? 'no samples' : `${(ms / 1000).t
 const ratio = (n: number, total: number) => total ? `${(100 * n / total).toFixed(1)}%` : 'no samples'
 const row = (key: string, value: string) => `${key.padEnd(19)}${value}`
 const tokens = (text: string) => countTokens(text, Encoding.O200kBase)
-const reference = '[Identical read: see the first matching result in this batch.]'
+const reference = '[Identical read: unchanged from the previous full result for this exact selector.]'
 const referenceTokens = tokens(reference)
 type Messages = ContextEvent['messages']
 
-// A batch ends at any non-result. Never rely on evidence outside the actual request.
+// Only compare explicit, finite selectors. Range intersection alone never proves equal text.
+function recordRange(ranges: Map<string, [number, number][]>, path: string) {
+  const match = /^(.+):(\d+)([-+])(\d+)(?::raw)?$/.exec(path)
+  if (!match) return false
+  const start = Number(match[2])
+  const end = match[3] === '+' ? start + Number(match[4]) - 1 : Number(match[4])
+  if (!start || end < start || !Number.isSafeInteger(end)) return false
+  const previous = ranges.get(match[1]) ?? []
+  let overlap = false
+  for (const [a, b] of previous) {
+    if (a === start && b === end) return false
+    if (a <= end && b >= start) overlap = true
+  }
+  previous.push([start, end])
+  ranges.set(match[1], previous)
+  return overlap
+}
+
+function mutationTargets(args: Record<string, unknown>) {
+  if (typeof args.input === 'string') {
+    const paths = Array.from(args.input.matchAll(/^@@:open (.+)$/gm), match => match[1].trim())
+    return paths.length ? paths : undefined
+  }
+  return typeof args.path === 'string' ? [args.path] : undefined
+}
+
+// Walk forward only. Appending a turn cannot change any previously rendered message.
+// Rebuild anchors from this request, so compaction cannot leave dangling references.
 function scan(messages: Messages, mode: 'summary' | 'measure' | 'rewrite') {
   const seen = new Map<string, Map<string, number>>()
-  const batch = new Map<string, string | null>()
+  const anchors = new Map<string, { text: string; turn: number; size?: number }>()
+  const ranges = new Map<string, [number, number][]>()
+  const otherOutputs = new Map<string, Set<string>>()
+  let overlaps = 0, otherRepeats = 0, otherTokens = 0, turn = 0, crossTurn = 0
   const rewrite = mode === 'rewrite'
   const calls = new Map<string, string>()
   let output: Messages | undefined
@@ -25,27 +55,54 @@ function scan(messages: Messages, mode: 'summary' | 'measure' | 'rewrite') {
   let cached = 0, prompt = 0, wait = 0, samples = 0
   for (const [index, msg] of messages.entries()) {
     if (msg.role !== 'toolResult') {
-      batch.clear()
       calls.clear()
-      if (msg.role !== 'assistant') continue
+      if (msg.role !== 'assistant') {
+        if (msg.role === 'compactionSummary' || msg.role === 'branchSummary') anchors.clear()
+        continue
+      }
+      turn++
       if (!rewrite && msg.usage) {
         cached += msg.usage.cacheRead
         prompt += msg.usage.input + msg.usage.cacheRead + msg.usage.cacheWrite
         if (msg.ttft != null) { wait += msg.ttft; samples++ }
       }
       for (const block of msg.content) {
-        if (block.type === 'toolCall' && block.name === 'read' && typeof block.arguments.path === 'string')
+        if (block.type !== 'toolCall') continue
+        if (block.name === 'read' && typeof block.arguments.path === 'string') {
           calls.set(block.id, block.arguments.path)
+        } else if (block.name === 'edit' || block.name === 'write') {
+          // Invalidate explicit targets early; exact result equality still guards external edits.
+          const paths = mutationTargets(block.arguments)
+          if (!paths) anchors.clear()
+          else for (const selector of anchors.keys()) {
+            if (paths.some(path => selector === path || selector.startsWith(`${path}:`))) anchors.delete(selector)
+          }
+        }
       }
       continue
     }
-    if (msg.toolName !== 'read' || msg.isError || msg.content.length !== 1 || msg.content[0].type !== 'text') continue
+    if (msg.toolName !== 'read' && mode !== 'measure') continue
+    const plain = !msg.isError && msg.content.length === 1 && msg.content[0].type === 'text'
+    if (msg.toolName !== 'read') {
+      if (!plain || msg.content[0].type !== 'text') continue
+      const value = msg.content[0].text
+      if (!value) continue
+      const outputs = otherOutputs.get(msg.toolName) ?? new Set<string>()
+      if (outputs.has(value)) { otherRepeats++; otherTokens += tokens(value) }
+      outputs.add(value)
+      otherOutputs.set(msg.toolName, outputs)
+      continue
+    }
     const path = calls.get(msg.toolCallId)
     if (!path) continue
     calls.delete(msg.toolCallId)
     const block = msg.content[0]
+    if (!plain || block.type !== 'text' || !block.text || Object.keys(block).some(key => key !== 'text' && key !== 'type')) {
+      anchors.delete(path)
+      continue
+    }
     const text = block.text
-    if (!text) continue
+    if (mode === 'measure' && recordRange(ranges, path)) overlaps++
     let size: number | undefined
     if (!rewrite) {
       const outputs = seen.get(path) ?? new Map<string, number>()
@@ -56,17 +113,19 @@ function scan(messages: Messages, mode: 'summary' | 'measure' | 'rewrite') {
       reads++
       if (mode === 'summary') continue
     }
-    if (Object.keys(block).some(key => key !== 'text' && key !== 'type')) continue
-    if (!batch.has(path)) {
-      batch.set(path, text)
+    const anchor = anchors.get(path)
+    if (!anchor || anchor.text !== text) {
+      anchors.set(path, { text, turn, size })
       continue
     }
-    if (batch.get(path) !== text) {
-      batch.set(path, null)
+    // Require larger savings for distant evidence; refresh small excerpts instead.
+    const distance = turn - anchor.turn
+    const gain = (anchor.size ??= tokens(text)) - referenceTokens
+    if (gain < Math.min(256, 1 + distance * 4)) {
+      anchor.turn = turn
       continue
     }
-    const gain = (size ?? tokens(text)) - referenceTokens
-    if (gain <= 0) continue
+    if (distance > 0) crossTurn++
     eligible++
     saved += gain
     if (rewrite) {
@@ -74,7 +133,8 @@ function scan(messages: Messages, mode: 'summary' | 'measure' | 'rewrite') {
       output[index] = { ...msg, content: [{ type: 'text', text: reference }] }
     }
   }
-  return { output, reads, repeats, chars, repeatedTokens, total, saved, eligible, cached, prompt, wait, samples }
+  return { output, reads, repeats, chars, repeatedTokens, total, saved, eligible, cached, prompt, wait, samples,
+    overlaps, otherRepeats, otherTokens, crossTurn }
 }
 
 function history(agents: boolean) {
@@ -165,7 +225,7 @@ export function registerTurbo(pi: ExtensionAPI, marker: string) {
           return
         }
         ctx.ui.notify([`Turbo · optimization ${existsSync(marker) ? 'ON' : 'OFF'} · global`,
-          'Only identical read text in one batch is shortened.',
+          'Identical reads can reuse earlier results across turns.',
           'History stays intact. Switching may invalidate prompt cache.',
           '/turbo compare    /turbo optimize on    /turbo optimize off'].join('\n'))
         return
@@ -185,20 +245,23 @@ export function registerTurbo(pi: ExtensionAPI, marker: string) {
       const messages: Messages = []
       for (const entry of ctx.sessionManager.getBranch()) if (entry.type === 'message') messages.push(entry.message)
       const mode = !section || section === 'context' ? 'summary' : 'measure'
-      const { reads, repeats, chars, repeatedTokens, total, saved, eligible, cached, prompt, wait, samples } = scan(messages, mode)
+      const { reads, repeats, chars, repeatedTokens, total, saved, eligible, cached, prompt, wait, samples,
+        overlaps, otherRepeats, otherTokens, crossTurn } = scan(messages, mode)
       if (section === 'waste') {
         ctx.ui.notify(['Turbo · duplicate read analysis · branch (o200k)',
           row('Read text', `${number(total)} tokens · ${reads} results`),
           row('Repeated text', `${number(repeatedTokens)} tokens · ${ratio(repeatedTokens, total)}`),
           row('Protected repeats', `${repeats - eligible} of ${repeats}`),
           row('Eligible', `${eligible} · ${number(saved)} tokens net`),
-          'Revalidation may be intentional. Only same-batch copies qualify.'].join('\n'))
+          row('Range overlaps', `${overlaps} distinct intersecting selectors`),
+          row('Other tool copies', `${otherRepeats} · ${number(otherTokens)} tokens`),
+          'Overlaps and non-read outputs are reported, never trimmed.'].join('\n'))
         return
       }
       if (section === 'compare') {
         ctx.ui.notify(['Turbo · branch replay · read text only (o200k)',
           row('Exact repeats', `${repeats} / ${reads} · ${number(repeatedTokens)} tokens`),
-          row('Eligible', `${eligible} same-batch repeats`),
+          row('Eligible', `${eligible} · ${crossTurn} across turns`),
           row('Before', number(total)), row('After', number(total - saved)),
           row('Potential saving', `${number(saved)} tokens · ${ratio(saved, total)}`),
           'Includes pre-compaction history. Not billed savings.'].join('\n'))
@@ -209,6 +272,8 @@ export function registerTurbo(pi: ExtensionAPI, marker: string) {
         if (usage && usage.percent >= 80) tips.push(`Context ${usage.percent.toFixed(0)}% full. Review /turbo tokens before /compact.`)
         if (saved) tips.push(`${number(saved)} tokens eligible. See /turbo compare. Optimization ${existsSync(marker) ? 'ON' : 'OFF'} globally.`)
         if (repeats > eligible) tips.push(`${repeats - eligible} other repeat reads. Check whether revalidation was necessary.`)
+        if (overlaps) tips.push(`${overlaps} overlapping ranges. Narrow the next read to missing lines.`)
+        if (otherTokens) tips.push(`${number(otherTokens)} repeated non-read tokens. Review /turbo waste before repeating commands.`)
         const failures = ranked.find(([, s]) => s.errors)
         if (failures) tips.push(`${failures[0]} had ${failures[1].errors} failed calls. Inspect retries.`)
         if (ranked.length) tips.push(`${ranked[0][0]} leads cumulative tool time (${time(ranked[0][1].ms)}). Inspect /turbo tools.`)
