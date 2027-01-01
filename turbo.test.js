@@ -1,6 +1,7 @@
 import { test, expect, afterEach } from 'bun:test'
 import { registerTurbo } from './turbo.ts'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { Database } from 'bun:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { countTokens, Encoding } from '@oh-my-pi/pi-natives'
@@ -15,9 +16,12 @@ function session() {
   const events = {}, branch = []
   let run, output
   dir ??= mkdtempSync(join(tmpdir(), 'turbo-'))
-  registerTurbo({ on: (name, cb) => events[name] = cb, registerCommand: (_, cmd) => run = cmd.handler }, join(dir, 'turbo.disabled'))
-  const ctx = { getContextUsage: () => undefined, sessionManager: { getBranch: () => branch, getSessionId: () => 'local' }, ui: { notify: s => output = s } }
-  return { events, branch, ctx, async report(section = '') {
+  registerTurbo({ on: (name, cb) => {
+    const previous = events[name]
+    events[name] = (...args) => { previous?.(...args); return cb(...args) }
+  }, registerCommand: (_, cmd) => run = cmd.handler }, join(dir, 'turbo.disabled'))
+  const ctx = { agent: { kind: 'main' }, getContextUsage: () => undefined, sessionManager: { getBranch: () => branch, getSessionId: () => 'local' }, ui: { notify: s => output = s } }
+  return { events, branch, ctx, emit(name, event = {}) { return events[name](event, ctx) }, async report(section = '') {
     await run(section, ctx)
     return output
   } }
@@ -164,4 +168,167 @@ test('native breakdown reports reserve and unavailable context separately', asyn
   expect(await report('tokens')).toContain('No context breakdown')
   ctx.getContextBreakdown = async () => ({categories:[{label:'Skills',tokens:400}],usedTokens:400,contextWindow:1000,freeTokens:500,autoCompactBufferTokens:100})
   expect(await report('tokens')).toMatch(/Skills +400[\s\S]+Free +500[\s\S]+reserve +100/)
+})
+
+function response(emit, { model = 'gpt-6.2-sol', upstreamModel, stopReason = 'stop', text = '' } = {}) {
+  emit('turn_end', { message: {
+    role: 'assistant', model, upstreamModel, stopReason, content: [{ type: 'text', text }],
+    usage: { input: 10, output: 5, cacheRead: 20, cacheWrite: 2 },
+  }, toolResults: [] })
+}
+
+function result(emit, toolName, input, extras = {}) {
+  emit('tool_result', {
+    toolName, toolCallId: 'private-call-id', input, isError: false,
+    content: [{ type: 'text', text: 'private-output' }], ...extras,
+  })
+}
+
+test('outcomes attribute Jev advice, actual usage and an explicit review across OMP continuations', async () => {
+  const { emit, report } = session()
+  expect(await report('outcomes')).toContain('No completed turns')
+  emit('agent_start')
+  result(emit, 'jev_decide', { kind: 'implementation', scope: 'routine', other: 'private-choice' }, {
+    content: [{ type: 'text', text: 'Choose B (Jev 97.0%): fit=existing. Proceed within the existing mandate and verify. Not approval. (cached this turn)' }],
+  })
+  result(emit, 'jev_lead', { stage: 'fresh', finding: 'settled', scope: 'cross_module' }, {
+    content: [{ type: 'text', text: '--model openai-codex/gpt-6.3-astra --effort medium\nlocal policy: settled, cross_module. Fresh Lead only.' }],
+  })
+  result(emit, 'bash', { command: 'bun test private-target' }, {
+    parentToolCallId: 'private-parent-id', details: { wallTimeNoticeEmitted: false, wallTimeMs: 210 },
+  })
+  response(emit, { model: 'gateway-private-alias', upstreamModel: 'gpt-6.2-sol', stopReason: 'toolUse' })
+  emit('agent_end', { willContinue: true, awaitingAsyncWork: true })
+  expect(await report('outcomes')).toContain('No completed turns')
+  emit('agent_start')
+  response(emit, { text: '**Accepted** — behavior verified.\n\n**Architect — Independent Verification**\n- private-evidence' })
+  emit('agent_end')
+  emit('session_shutdown')
+  const text = await session().report('outcomes')
+  expect(text).toContain('1 observed')
+  expect(text).toContain('gpt-6.2-sol · decision + Lead')
+  expect(text).toContain('2 model rounds · 20 input / 40 cache read / 4 cache write / 10 output')
+  expect(text).toContain('Assistant reports (unconfirmed): 1 accepted')
+  expect(text).toContain('0 accepted / 0 needs revision / 0 blocked / 0 held / 1 unknown (0 from direct input)')
+  expect(text).toContain('1 pass / 0 fail / 0 incomplete · 1 shell results (1 nested)')
+  expect(text).toContain('Decision · implementation · routine · Jev cached B')
+  expect(text).toContain('Lead · fresh · settled · cross_module · gpt-6.3-astra medium')
+  expect(text).not.toContain('gpt-6.3-astra · Lead')
+  const disk = readFileSync(join(dir, 'turbo-outcomes.db')).toString()
+  expect(disk).not.toContain('private-')
+  expect(text).not.toContain('private-')
+})
+
+test('examples and optional test scripts are not evidence of acceptance or verification', async () => {
+  const { emit, report } = session()
+  emit('agent_start')
+  result(emit, 'bash', { command: 'npm test --if-present' }, { details: { exitCode: 0 } })
+  response(emit, { text: 'For example:\nAccepted\nArchitect — Independent Verification: sample' })
+  emit('agent_end')
+  const text = await report('outcomes')
+  expect(text).toContain('Assistant reports (unconfirmed): 0 accepted')
+  expect(text).toContain('0 pass / 0 fail / 0 incomplete · 1 shell')
+  expect(text).toContain('1 unknown (0 from direct input)')
+})
+
+test('unreviewed work stays unknown; only direct explicit feedback updates the prior turn', async () => {
+  const { emit, report } = session()
+  emit('agent_start')
+  result(emit, 'bash', { command: 'bun run check' }, { details: { wallTimeNoticeEmitted: false } })
+  response(emit, { text: 'Accepted. The check passed.\n```\nArchitect — Independent Verification: sample text\n```' })
+  emit('agent_end', { messages: [{ role: 'assistant', content: 'do not count history again' }] })
+  emit('input', { source: 'extension', text: 'Verdict: Accepted' })
+  expect(await report('outcomes')).toContain('1 unknown (0 from direct input)')
+  expect(await report('outcomes')).toContain('gpt-6.2-sol · no Jev')
+  await new Promise(resolve => setImmediate(resolve))
+  emit('input', { source: 'rpc', text: 'Correction: private-missing-behavior' })
+  emit('input', { source: 'interactive', text: 'Verdict: Needs Revision' })
+  emit('agent_start')
+  response(emit, { model: 'wrapped-private-model', text: 'Done.' })
+  emit('agent_end')
+  emit('session_shutdown')
+  const text = await report('outcomes')
+  expect(text).toContain('2 observed')
+  expect(text).toContain('0 accepted / 1 needs revision / 0 blocked / 0 held / 1 unknown (1 from direct input) · 1 explicit corrections')
+  expect(text).toContain('other model · no Jev')
+  expect(text).not.toContain('private-')
+})
+
+test('failed nested checks, timeouts, model aborts and shutdown are distinct from reviews', async () => {
+  const { emit, report } = session()
+  emit('agent_start')
+  result(emit, 'jev_lead', { stage: 'fresh', finding: 'protected', scope: 'single' }, { isError: true })
+  const script = 'bun test demo || true'
+  result(emit, 'bash', { command: script }, { parentToolCallId: 'eval', details: { trace: {
+    script, status: 0, units: [{ at: 0, nodes: [
+      { k: 'simple', lo: 0, hi: 13, runs: 1, fails: 1, st: 1 },
+      { k: 'simple', lo: 17, hi: 21, runs: 1, st: 0 },
+    ] }],
+  } } })
+  result(emit, 'bash', { command: 'bun test' }, { isError: true, details: { timedOut: true } })
+  result(emit, 'bash', { command: 'pytest' }, { isError: true, details: { exitCode: 1 } })
+  result(emit, 'bash', { command: 'bun check' }, { details: { backgroundJobs: [{}] } })
+  result(emit, 'bash', { command: 'echo bun test' }, { details: { wallTimeNoticeEmitted: false } })
+  result(emit, 'bash', { command: 'bun test --help' }, { details: { wallTimeNoticeEmitted: false } })
+  response(emit, { model: 'gpt-6.3-astra', stopReason: 'aborted',
+    text: 'Accepted\nArchitect — Independent Verification: partial response' })
+  emit('agent_end')
+  emit('agent_start')
+  response(emit, { stopReason: 'error' })
+  emit('agent_end')
+  emit('agent_start')
+  emit('session_shutdown')
+  const text = await report('outcomes')
+  expect(text).toContain('3 observed')
+  expect(text).toContain('0 pass / 2 fail / 2 incomplete · 6 shell results (1 nested) · 3 tool errors')
+  expect(text).toContain('1 errored / 1 aborted model rounds · 1 error / 2 interrupted turn endings')
+  expect(text).toContain('0 held / 3 unknown')
+  expect(text).toContain('Lead · fresh · protected · single · error')
+})
+
+test('one turn with two observed models is not credited to either model alone', async () => {
+  const { emit, report } = session()
+  const coder = 'Muse-Glimmer-1.5-30B-Coder393-EfficientThink-Spellbreak-Q3_LynnStyle'
+  emit('agent_start')
+  response(emit, { model: coder, stopReason: 'error' })
+  emit('agent_end', { willContinue: true })
+  emit('agent_start')
+  response(emit)
+  emit('agent_end')
+  emit('agent_start')
+  response(emit, { model: coder })
+  emit('agent_end')
+  emit('session_shutdown')
+  const text = await report('outcomes')
+  expect(text).toMatch(/mixed models · no Jev\n1 turns .*2 model rounds/)
+  expect(text).toMatch(/Coder393 · no Jev\n1 turns .*1 model rounds/)
+  expect(text).not.toContain('gpt-6.2-sol · no Jev')
+})
+
+test('a locked outcomes database preserves a bounded local sample without stopping Turbo', async () => {
+  const { emit, report } = session()
+  for (let i = 0; i < 257; i++) {
+    emit('agent_start')
+    response(emit, { text: 'No verdict' })
+    emit('agent_end')
+  }
+  emit('session_shutdown')
+  const db = new Database(join(dir, 'turbo-outcomes.db'))
+  try {
+    expect(db.query('SELECT count(*) FROM turns').values()).toEqual([[256]])
+    db.exec('BEGIN EXCLUSIVE')
+    emit('agent_start')
+    response(emit, { model: 'gpt-6.3-astra' })
+    emit('agent_end')
+    emit('session_shutdown')
+    const text = await report('outcomes')
+    expect(text).toContain('Saved outcomes could not be read.')
+    expect(text).toContain('Unsaved in this process: 1.')
+    expect(text).toContain('gpt-6.3-astra · no Jev')
+    expect(await report('optimize')).toContain('ON · global')
+    db.exec('ROLLBACK')
+    emit('session_shutdown')
+    expect(await session().report('outcomes')).toContain('gpt-6.3-astra · no Jev')
+    expect(db.query('SELECT count(*) FROM turns').values()).toEqual([[256]])
+  } finally { db.close() }
 })

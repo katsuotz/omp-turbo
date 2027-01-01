@@ -1,6 +1,6 @@
 # OMP Turbo
 
-A local [Oh My Pi](https://github.com/can1357/oh-my-pi) extension that shortens repeated file reads and shows where context and tool time go. **Optimization is on by default.** No extra model calls, telemetry, or server.
+A local [Oh My Pi](https://github.com/can1357/oh-my-pi) extension that shortens repeated file reads and shows where context and tool time go. **Optimization is on by default.** No extra model calls, network reporting, or server.
 
 ## Install
 
@@ -53,8 +53,21 @@ Overlapping line ranges and repeated output from other tools are **reported only
 | `/turbo waste` · `/turbo compare` | Duplicate output, overlapping selectors and estimated before/after read tokens |
 | `/turbo tools` | Cumulative, mean and maximum tool time, calls and errors since session start |
 | `/turbo history` · `/turbo agents` | Seven-day aggregates across projects from `~/.omp/stats.db`; use `/stats` to sync |
+| `/turbo outcomes` | Local model and Jev cohorts, usage, verification and explicit reviews; no `/stats` or Jev installation required |
 
 To check your own workload, run `/turbo compare` after a coding session. The preview includes pre-compaction branch history, not a reconstruction of every provider request.
+
+### Outcomes
+
+Run `/turbo outcomes` after a prompt settles. One sample spans an OMP top-level agent start through terminal end, including tool calls and automatic continuations. Elapsed time is wall time; token totals sum OMP's input, output, cache-read and cache-write usage across reported model rounds. The model comes from the OMP response (upstream model when known), not the live selector. Terra, Sol, Astra, Coder393, Muse AtomicChat and Qwen4 have fixed labels; other model identifiers are not saved. A turn with multiple observed model buckets is reported as mixed.
+
+Turbo records existing Jev decision scope, kind, result and source, and Lead triage, recommendation and effort. Both are attached to the turn that used the tool. A Lead recommendation is not proof of a worker launch or the worker's actual model. Unlinked later turns are not attributed to that recommendation. No Jev calls form their own cohort. Differences between cohorts are observations, not model rankings or causal effects.
+
+Checks count supported foreground test, build, lint and typecheck invocations from OMP `tool_result`, including nested shell calls. A compound command only counts check nodes OMP traced as executed; a background handoff or timeout is not a pass. Later background completions and manual or browser checks are not inferred. Receiving a tool result or reaching a normal model stop is not review.
+
+Only direct `Verdict: Accepted`, `Verdict: Needs Revision`, `Verdict: Blocked` or `Verdict: Held` input marks the last completed turn in the same session. Otherwise its outcome is unknown. Turbo lists assistant reports separately when they begin with a verdict and include independent verification. Direct `Correction: …`, `Koreksi: …` and `Ralat: …` count as correction signals. These diagnostics do not change permissions or workflow decisions.
+
+The newest 256 turns are kept locally in `~/.omp/agent/turbo-outcomes.db`. Rows contain numeric metrics and fixed category labels only—no transcript, prompts, commands, output, session or project identifiers, credentials or absolute timestamps. Writes are deferred and SQLite does not wait for locks; unsaved samples stay in bounded process memory if storage is temporarily unavailable.
 
 ## Development
 

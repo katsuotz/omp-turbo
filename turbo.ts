@@ -1,5 +1,5 @@
-import type { ContextEvent, ExtensionAPI } from '@oh-my-pi/pi-coding-agent'
-import { join } from 'node:path'
+import type { ContextEvent, ExtensionAPI, ToolResultEvent } from '@oh-my-pi/pi-coding-agent'
+import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { existsSync, rmSync, writeFileSync } from 'node:fs'
 import { Database } from 'bun:sqlite'
@@ -171,11 +171,340 @@ function history(agents: boolean) {
   } finally { db.close() }
 }
 
+type TurboAPI = Pick<ExtensionAPI, 'on' | 'registerCommand'>
+const outcomeLimit = 256
+// Keep model buckets public and finite. Never persist arbitrary configured aliases or upstream strings.
+const models = ['gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6.3-astra'] as const
+const localModels: Record<string, string> = {
+  'Muse-Glimmer-1.5-30B-Coder393-EfficientThink-Spellbreak-Q3_LynnStyle': 'Coder393',
+  'Muse-Glimmer-1.5-30B-Uncensored-RCO-10650M': 'Muse AtomicChat',
+  'Qwen4-35B-A3B-IQ3_S': 'Qwen4',
+}
+const verdicts = ['accepted', 'needs revision', 'blocked', 'held'] as const
+type Verdict = typeof verdicts[number]
+type Outcome = {
+  ms: number; model: string; requests: number; input: number; output: number; cacheRead: number; cacheWrite: number
+  errors: number; toolErrors: number; aborted: number; interrupted: boolean; terminalError: boolean
+  shell: number; nested: number; passed: number; failed: number; incomplete: number
+  decision: boolean; lead: boolean; tags: Record<string, number>
+  review?: Verdict; reviewer?: 'reported' | 'input'; corrections: number
+}
+type OutcomeRecord = { data: Outcome; id?: number }
+
+function category<const T extends string>(value: unknown, choices: readonly T[]): T | 'unknown' {
+  return choices.find(choice => choice === value) ?? 'unknown'
+}
+
+function jevTag(e: ToolResultEvent) {
+  const { toolName, input, isError } = e
+  const first = e.content[0]
+  const text = first?.type === 'text' ? first.text : ''
+  if (toolName === 'jev_decide') {
+    const kind = category(input.kind, ['implementation', 'verification', 'diagnosis', 'ordering'])
+    const scope = category(input.scope, ['routine', 'missing_facts', 'owner_required', 'outside_mandate'])
+    const pick = /^Choose ([AB]) \((local policy|Jev \d{2,3}\.\d%)\):/.exec(text)
+    const result = isError ? 'error' : pick
+      ? `${pick[2] === 'local policy' ? 'local' : text.endsWith(' (cached this turn)') ? 'Jev cached' : 'Jev'} ${pick[1]}`
+      : text.startsWith('HOLD this step.') ? 'hold' : text.startsWith('INSPECT first.') ? 'inspect'
+        : text.startsWith('Equivalent on the supplied facts.') ? 'equivalent A' : 'unknown'
+    return `Decision · ${kind} · ${scope} · ${result}`
+  }
+  const stage = category(input.stage, ['fresh', 'running', 'owner_pinned'])
+  const finding = category(input.finding, ['unexplained', 'protected', 'second_revision', 'settled'])
+  const scope = category(input.scope, ['single', 'cross_module', 'local_tool'])
+  const flags = /^--model openai-codex\/(gpt-6\.[23]-(?:sol|astra)) --effort (high|medium)\nlocal policy:/.exec(text)
+  const model = category(flags?.[1], models)
+  const result = isError ? 'error' : flags && model !== 'unknown' ? `${model} ${flags[2]}`
+    : text.startsWith('Keep the running Lead.') ? 'running' : text.startsWith('Use the owner’s explicit selection.') ? 'owner pinned' : 'unknown'
+  return `Lead · ${stage} · ${finding} · ${scope} · ${result}`
+}
+
+const checkCommand = /^(?:(?:npm|pnpm|yarn|bun)(?: run)? (?:test|check|typecheck|lint|build)|node --test|(?:go|cargo|dotnet) test|pytest|(?:python3?|uv run python) -m pytest|(?:npx |bunx )?(?:vitest|jest|tsc))(?:\s|$)/
+function isCheck(s: string) {
+  const command = s.trim()
+  return checkCommand.test(command) && !/[;&|<>`$\r\n]/.test(command) &&
+    !/(?:^|\s)(?:-h|-V|--help|--version|--dry-run|--if-present|--collect-only|--listTests)(?:=|\s|$)/.test(command)
+}
+function observeShell(e: Extract<ToolResultEvent, { toolName: 'bash' }>, data: Outcome) {
+  const { details, input, isError } = e
+  data.shell++
+  if (e.parentToolCallId) data.nested++
+  if (input.name || input.pty) return
+  const trace = details?.trace
+  const command = trace?.script ?? input.command
+  if (typeof command !== 'string' || command.length > 4096) return
+  if (isCheck(command)) {
+    if (!details || details.timedOut || details.outputIncomplete || details.backgroundJobs?.length ||
+        details.async || (details.exitCode === undefined && trace?.status === undefined &&
+          typeof details.wallTimeNoticeEmitted !== 'boolean')) data.incomplete++
+    else if (isError || (details.exitCode ?? trace?.status ?? 0) !== 0) data.failed++
+    else data.passed++
+    return
+  }
+  // Compound shell status may hide a failed check. Use statuses of commands that actually ran.
+  if (!trace) return
+  const bytes = Buffer.from(command)
+  for (const unit of trace.units) {
+    if (unit.at == null || unit.runner || unit.callout) continue
+    for (const node of unit.nodes) {
+      if (node.k !== 'simple' || !node.runs || !isCheck(bytes.toString('utf8', unit.at + node.lo, unit.at + node.hi))) continue
+      if (node.bg || node.live || node.st == null || details?.outputIncomplete || details?.timedOut) data.incomplete++
+      else if (node.fails || node.st !== 0) data.failed++
+      else data.passed++
+    }
+  }
+}
+
+function reportedReview(content: Extract<Messages[number], { role: 'assistant' }>['content']) {
+  if (!content.some(part => part.type === 'text' && /independent verification/i.test(part.text))) return
+  let verdict: Verdict | undefined, evidence = false, fenced = false, inEvidence = false
+  let beginning = true
+  for (const part of content) {
+    if (part.type !== 'text') continue
+    for (const raw of part.text.slice(0, 12_000).split('\n')) {
+      if (beginning && raw.trim()) {
+        if (!/^(?:#+\s*)?(?:Verdict:\s*)?(Accepted|Needs Revision|Blocked|Held)(?:\s*[—–:-]|\s*\.?$)/i.test(raw.trim().replaceAll('**', '').replaceAll('__', ''))) return
+        beginning = false
+      }
+      if (/^\s*(?:`{3,}|~{3,})/.test(raw)) { fenced = !fenced; continue }
+      if (fenced || /^\s*>/.test(raw)) continue
+      const line = raw.trim().replace(/^[# ]+/, '').replaceAll('**', '').replaceAll('__', '')
+      if (/^Architect\s*[—–-]\s*Independent Verification\s*:?/i.test(line)) {
+        inEvidence = true
+        evidence ||= /^Architect\s*[—–-]\s*Independent Verification\s*:\s*\S/i.test(line)
+        continue
+      }
+      const match = /^(?:Verdict:\s*)?(Accepted|Needs Revision|Blocked|Held)(?:\s*[—–:-]|\s*\.?$)/i.exec(line)
+      if (match) {
+        const next = category(match[1].toLowerCase(), verdicts)
+        if (next === 'unknown' || (verdict && verdict !== next)) return
+        verdict = next
+        inEvidence = false
+      } else if (inEvidence && line) {
+        if (/^\s*#/.test(raw) || /^\s*\*\*.+\*\*:?\s*$/.test(raw)) inEvidence = false
+        else evidence = true
+      }
+    }
+  }
+  return evidence ? verdict : undefined
+}
+
+function summarizeOutcomes(records: Outcome[], localOnly: number, unavailable: boolean) {
+  const lines = [`Turbo · outcomes · newest ${outcomeLimit} local turns across projects · ${records.length} observed`]
+  if (unavailable) lines.push('Saved outcomes could not be read.')
+  if (localOnly) lines.push(`Unsaved in this process: ${localOnly}.`)
+  if (!records.length) return [...lines, 'No completed turns observed yet.'].join('\n')
+  function stats(turns: Outcome[]) {
+    let ms = 0, requests = 0, input = 0, cacheRead = 0, cacheWrite = 0, output = 0
+    let errors = 0, endedError = 0, aborted = 0, interrupted = 0, toolErrors = 0, corrections = 0
+    let passed = 0, failed = 0, incomplete = 0, shell = 0, nested = 0, inputReviews = 0, unknown = 0
+    const reviews = { accepted: 0, 'needs revision': 0, blocked: 0, held: 0 }
+    const reports = { ...reviews }
+    for (const t of turns) {
+      ms += t.ms; requests += t.requests; input += t.input; cacheRead += t.cacheRead; cacheWrite += t.cacheWrite; output += t.output
+      errors += t.errors; endedError += Number(t.terminalError); aborted += t.aborted; interrupted += Number(t.interrupted)
+      toolErrors += t.toolErrors; corrections += t.corrections
+      passed += t.passed; failed += t.failed; incomplete += t.incomplete; shell += t.shell; nested += t.nested
+      if (t.review && t.reviewer === 'input') {
+        reviews[t.review]++
+        inputReviews++
+      } else {
+        unknown++
+        if (t.review && t.reviewer === 'reported') reports[t.review]++
+      }
+    }
+    return [
+      `${turns.length} turns · mean ${time(ms / turns.length)} · ${number(requests)} model rounds · ${number(input)} input / ${number(cacheRead)} cache read / ${number(cacheWrite)} cache write / ${number(output)} output tokens`,
+      `Direct verdicts: ${reviews.accepted} accepted / ${reviews['needs revision']} needs revision / ${reviews.blocked} blocked / ${reviews.held} held / ${unknown} unknown (${inputReviews} from direct input) · ${corrections} explicit corrections`,
+      `Assistant reports (unconfirmed): ${reports.accepted} accepted / ${reports['needs revision']} needs revision / ${reports.blocked} blocked / ${reports.held} held`,
+      `Checks: ${passed} pass / ${failed} fail / ${incomplete} incomplete · ${shell} shell results (${nested} nested) · ${toolErrors} tool errors · ${errors} errored / ${aborted} aborted model rounds · ${endedError} error / ${interrupted} interrupted turn endings`,
+    ]
+  }
+  lines.push(...stats(records), '', 'By observed OMP model and Jev exposure')
+  const cohorts = new Map<string, Outcome[]>()
+  const tags = new Map<string, { calls: number; turns: Outcome[] }>()
+  for (const t of records) {
+    const exposure = t.decision ? t.lead ? 'decision + Lead' : 'decision' : t.lead ? 'Lead' : 'no Jev'
+    const key = `${t.model} · ${exposure}`
+    const turns = cohorts.get(key)
+    if (turns) turns.push(t)
+    else cohorts.set(key, [t])
+    for (const [tag, calls] of Object.entries(t.tags)) {
+      const item = tags.get(tag) ?? { calls: 0, turns: [] }
+      item.calls += calls
+      item.turns.push(t)
+      tags.set(tag, item)
+    }
+  }
+  for (const [key, turns] of [...cohorts].sort(([a], [b]) => a.localeCompare(b))) lines.push(key, ...stats(turns))
+  if (tags.size) {
+    lines.push('', 'Most observed Jev categories (turns may overlap)')
+    for (const [key, { calls, turns }] of [...tags].sort((a, b) => b[1].calls - a[1].calls).slice(0, 8)) {
+      lines.push(`${key} · ${calls} calls`, ...stats(turns))
+    }
+  }
+  lines.push('', 'Lead flags are recommendations, not worker model or launch evidence.',
+    'Reviews are explicit reported or direct-input verdicts; latency, tool success and model completion do not establish correctness.',
+    'Cohorts are observational; other and mixed models are pooled, not ranked.')
+  return lines.join('\n')
+}
+
+function registerOutcomes(pi: TurboAPI, path: string) {
+  let active: { start: number; data: Outcome; stop?: string; review?: Verdict } | undefined
+  let last: OutcomeRecord | undefined
+  const pending = new Set<OutcomeRecord>()
+  let scheduled = false
+  function flush() {
+    scheduled = false
+    if (!pending.size) return
+    let db: Database | undefined
+    try {
+      db = new Database(path)
+      db.exec('PRAGMA busy_timeout=0; CREATE TABLE IF NOT EXISTS turns (id INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL)')
+      const insert = db.query('INSERT INTO turns (data) VALUES (?)')
+      const update = db.query('UPDATE turns SET data = ? WHERE id = ?')
+      const batch = [...pending]
+      const ids = db.transaction(() => {
+        const saved = batch.map(record => {
+          const data = JSON.stringify(record.data)
+          if (record.id === undefined) return Number(insert.run(data).lastInsertRowid)
+          update.run(data, record.id)
+          return record.id
+        })
+        db!.exec(`DELETE FROM turns WHERE id <= (SELECT max(id) - ${outcomeLimit} FROM turns)`)
+        return saved
+      })()
+      for (const [i, record] of batch.entries()) {
+        record.id = ids[i]
+        pending.delete(record)
+      }
+    } catch { /* Locked or unavailable: keep bounded in-memory samples; never await storage. */ }
+    finally { db?.close() }
+  }
+  function queue(record: OutcomeRecord) {
+    pending.add(record)
+    if (pending.size > outcomeLimit) pending.delete(pending.values().next().value!)
+    if (!scheduled) {
+      scheduled = true
+      setImmediate(flush).unref()
+    }
+  }
+  function finish(interrupted = false) {
+    if (!active) return
+    const { data, start, stop, review } = active
+    active = undefined
+    data.ms = Math.round(performance.now() - start)
+    data.interrupted = interrupted || stop === 'aborted' || (stop === 'toolUse') || (stop === undefined)
+    data.terminalError = stop === 'error' || stop === 'length'
+    if (!data.interrupted && !data.terminalError && review) {
+      data.review = review
+      data.reviewer = 'reported'
+    }
+    last = { data }
+    queue(last)
+  }
+  function reset() { finish(true); last = undefined }
+  pi.on('session_start', reset)
+  pi.on('session_switch', reset)
+  pi.on('session_tree', reset)
+  pi.on('session_shutdown', () => { reset(); flush() })
+  pi.on('agent_start', (_, ctx) => {
+    if (ctx.agent.kind !== 'main' || active) return
+    active = { start: performance.now(), data: {
+      ms: 0, model: 'unknown model', requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0,
+      errors: 0, toolErrors: 0, aborted: 0, interrupted: false, terminalError: false,
+      shell: 0, nested: 0, passed: 0, failed: 0, incomplete: 0, decision: false, lead: false, tags: {}, corrections: 0,
+    } }
+  })
+  pi.on('turn_end', ({ message }, ctx) => {
+    if (!active || ctx.agent.kind !== 'main' || message.role !== 'assistant') return
+    const { data } = active
+    const observed = message.upstreamModel ?? message.model
+    const model = category(observed, models)
+    const label = model !== 'unknown' ? model
+      : Object.hasOwn(localModels, observed) ? localModels[observed] : observed ? 'other model' : 'unknown model'
+    data.model = !data.requests || data.model === label ? label : 'mixed models'
+    data.requests++
+    if (message.usage) {
+      data.input += message.usage.input
+      data.output += message.usage.output
+      data.cacheRead += message.usage.cacheRead
+      data.cacheWrite += message.usage.cacheWrite
+    }
+    active.stop = message.stopReason
+    if (message.stopReason === 'error') data.errors++
+    if (message.stopReason === 'aborted') data.aborted++
+    active.review = message.stopReason === 'stop' ? reportedReview(message.content) : undefined
+  })
+  pi.on('tool_result', (e, ctx) => {
+    if (!active || ctx.agent.kind !== 'main') return
+    const { data } = active
+    if (e.toolName === 'bash') {
+      // Custom tool events are a catch-all in OMP's types; these details belong to its built-in bash.
+      const bash = e as Extract<ToolResultEvent, { toolName: 'bash' }>
+      if (bash.isError || bash.details?.exitCode) data.toolErrors++
+      observeShell(bash, data)
+    } else if (e.isError) data.toolErrors++
+    if (e.toolName !== 'jev_decide' && e.toolName !== 'jev_lead') return
+    if (e.toolName === 'jev_decide') data.decision = true
+    else data.lead = true
+    let tag = jevTag(e)
+    if (data.tags[tag] === undefined && Object.keys(data.tags).length >= 16) tag = 'Additional Jev categories'
+    data.tags[tag] = (data.tags[tag] ?? 0) + 1
+  })
+  pi.on('agent_end', ({ willContinue }, ctx) => {
+    if (!willContinue && ctx.agent.kind === 'main') finish()
+  })
+  pi.on('input', ({ source, text }, ctx) => {
+    if (source === 'extension' || ctx.agent.kind !== 'main') return
+    const target = active?.data ?? last?.data
+    if (!target) return
+    if (/^\s*(?:correction|koreksi|ralat):[ \t]+\S/i.test(text)) target.corrections++
+    else if (!active) {
+      const explicit = /^\s*Verdict:\s*(Accepted|Needs Revision|Blocked|Held)\s*\.?\s*$/i.exec(text)
+      if (!explicit) return
+      const verdict = category(explicit[1].toLowerCase(), verdicts)
+      if (verdict === 'unknown') return
+      target.review = verdict
+      target.reviewer = 'input'
+    } else return
+    if (!active && last) queue(last)
+  })
+  return () => {
+    let saved: { id: number; data: string }[] = []
+    let unavailable = false
+    let db: Database | undefined
+    try {
+      if (existsSync(path)) {
+        db = new Database(path, { readonly: true })
+        db.exec('PRAGMA busy_timeout=0')
+        saved = db.query<{ id: number; data: string }, []>(`SELECT id, data FROM turns ORDER BY id DESC LIMIT ${outcomeLimit}`).all()
+      }
+    } catch { unavailable = true }
+    finally { db?.close() }
+    const replacements = new Set<number>()
+    const records: Outcome[] = []
+    for (const record of pending) {
+      if (record.id !== undefined) replacements.add(record.id)
+      records.push(record.data)
+    }
+    const localOnly = records.length
+    records.reverse()
+    for (const record of saved) {
+      if (records.length >= outcomeLimit) break
+      if (replacements.has(record.id)) continue
+      try { records.push(JSON.parse(record.data) as Outcome) } catch { /* Ignore damaged rows. */ }
+    }
+    return summarizeOutcomes(records, localOnly, unavailable)
+  }
+}
+
 export default function turbo(pi: ExtensionAPI) {
   registerTurbo(pi, join(homedir(), '.omp', 'agent', 'turbo.disabled'))
 }
 
-export function registerTurbo(pi: Pick<ExtensionAPI, 'on' | 'registerCommand'>, disabledMarker: string) {
+export function registerTurbo(pi: TurboAPI, disabledMarker: string) {
+  const outcomes = registerOutcomes(pi, join(dirname(disabledMarker), 'turbo-outcomes.db'))
   const sizes = new Map<string, number>()
   const starts = new Map<string, number>()
   const timings = new Map<string, { ms: number; calls: number; errors: number; max: number }>()
@@ -209,9 +538,10 @@ export function registerTurbo(pi: Pick<ExtensionAPI, 'on' | 'registerCommand'>, 
   })
 
   pi.registerCommand('turbo', {
-    description: 'Local diagnostics · diagnose | waste | tokens | tools | agents | history | compare | optimize [on|off]',
+    description: 'Local diagnostics · diagnose | waste | tokens | tools | agents | history | outcomes | compare | optimize [on|off]',
     async handler(args, ctx) {
       const section = args.trim()
+      if (section === 'outcomes') return ctx.ui.notify(outcomes())
       if (section === 'history' || section === 'agents') {
         try { ctx.ui.notify(history(section === 'agents')) }
         catch { ctx.ui.notify('Cannot read ~/.omp/stats.db. Run /stats to sync or check the database path.', 'warning') }
@@ -248,7 +578,7 @@ export function registerTurbo(pi: Pick<ExtensionAPI, 'on' | 'registerCommand'>, 
         return
       }
       if (!['', 'context', 'diagnose', 'waste', 'compare'].includes(section)) {
-        ctx.ui.notify('Use /turbo diagnose | context | waste | tokens | tools | agents | history | compare | optimize [on|off]', 'warning')
+        ctx.ui.notify('Use /turbo diagnose | context | waste | tokens | tools | agents | history | outcomes | compare | optimize [on|off]', 'warning')
         return
       }
       const usage = ctx.getContextUsage()
@@ -298,7 +628,7 @@ export function registerTurbo(pi: Pick<ExtensionAPI, 'on' | 'registerCommand'>, 
         lines.push('Same path and identical text only, across this branch.', 'Past reads may already be compacted. Inspect /context.')
       } else {
         if (ranked.length) lines.push(row('Top tool', `${ranked[0][0]} · ${time(ranked[0][1].ms)} cumulative since start`))
-        lines.push('', '/turbo diagnose    tokens    waste    tools    agents', '/turbo compare     optimize    context    history')
+        lines.push('', '/turbo diagnose    tokens    waste    tools    agents', '/turbo compare     optimize    context    history    outcomes')
       }
       ctx.ui.notify(lines.join('\n'))
     },
